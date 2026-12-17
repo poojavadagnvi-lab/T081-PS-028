@@ -170,3 +170,9 @@ Problem Statement: PS-028
 Project Title:Chit Fund Auction Engine with Dividend Distribution and Defaulter Handling
 
 Repository: https://github.com/poojavadagnvi-lab/T081-PS-028
+## Demo Video
+
+Project demonstration (approximately 5 minutes):
+
+[Watch the Chit Fund Management System Demo](https://drive.google.com/file/d/1NL_1JCJp1wBBE4hm3OeNW69FzBkMw3JR/view?usp=drivesdk)
+
