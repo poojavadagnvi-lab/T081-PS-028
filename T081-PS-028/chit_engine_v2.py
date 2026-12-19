@@ -52,6 +52,7 @@ class Ticket:
         self.group = row["group_id"].strip()
         self.member_id = row["member_id"].strip()
         self.name = row["name"].strip()
+        self.role = row.get("role", "").strip().upper()
 
         joined = row.get("joined_month", "").strip()
         self.joined_month = int(joined) if joined else 1
@@ -136,13 +137,16 @@ class ChitFundEngine:
         surety = self.sureties.get(key)
         bank = self.bank_guarantees.get(key)
 
-        surety_total = ZERO
-        if surety:
-            surety_total = surety["income1"] + surety["income2"]
-
         bank_amount = bank["amount"] if bank else ZERO
 
-        if surety_total >= threshold or bank_amount >= threshold:
+        if (
+            (
+                surety
+                and surety["income1"] >= threshold
+                and surety["income2"] >= threshold
+            )
+            or bank_amount >= threshold
+        ):
             self.pending_prizes.pop(key, None)
 
             for statement in reversed(self.monthly_statements):
@@ -278,6 +282,7 @@ class ChitFundEngine:
     # SUBSCRIPTION
     # --------------------------------------------------------
 
+
     def subscription(self, command):
 
         p = command["parts"]
@@ -289,68 +294,87 @@ class ChitFundEngine:
         amount = money(p[5])
 
         if ticket_id not in self.tickets:
-
             self.reject(command, group_id, ticket_id, "UNKNOWN_TICKET")
+            return
+
+        if group_id not in self.groups:
+            self.reject(command, group_id, ticket_id, "UNKNOWN_GROUP")
             return
 
         ticket = self.tickets[ticket_id]
         group = self.groups[group_id]
 
         if ticket.group != group_id:
-
             self.reject(command, group_id, ticket_id, "WRONG_GROUP")
             return
 
         if amount <= ZERO:
-
             self.reject(command, group_id, ticket_id, "INVALID_AMOUNT")
             return
 
-        if ticket.joined_month > month or ticket.removed:
+        if month < 1 or month > group.count:
+            self.reject(command, group_id, ticket_id, "INVALID_MONTH")
+            return
 
+        if ticket.joined_month > month or ticket.removed:
             self.reject(command, group_id, ticket_id, "INACTIVE_TICKET")
             return
 
         history = ticket.payment_history[month]
 
-        # Duplicate timestamp: additional amount is excess credit.
+        # A repeated timestamp is excess credit, not a second subscription.
         if any(t == timestamp for t, a in history):
-
-            self.record_payment(ticket, group, month, amount, timestamp)
+            ticket.total_paid += amount
             return
 
         already_paid = sum((a for t, a in history), ZERO)
 
         previous_dividend = ZERO
-
         if month > 1:
             previous_dividend = ticket.ledger.get(
                 month - 1, {}
             ).get("dividend_received", ZERO)
 
-        due = max(
-            ZERO,
-            group.subscription - previous_dividend
-        )
-
+        due = max(ZERO, group.subscription - previous_dividend)
         remaining = max(ZERO, due - already_paid)
-
         accepted = min(amount, remaining)
 
-        if accepted > ZERO:
+        if accepted <= ZERO:
+            ticket.total_paid += amount
+            return
 
-            self.record_payment(
-                ticket, group, month, accepted, timestamp
-            )
+        # Subscription is due by the 10th of the month.
+        start = datetime.strptime(group.start_month, "%Y-%m")
+        total = start.year * 12 + start.month - 1 + month - 1
+        year = total // 12
+        mon = total % 12 + 1
+        deadline = datetime(year, mon, 10, 23, 59, 59)
 
-        # Extra money remains a credit, not another subscription.
+        # Calculate late days from the 11th to the payment date.
+        late_days = max(0, (timestamp.date() - deadline.date()).days)
+
+        # 1% monthly penalty, prorated daily on unpaid balance.
+        # Apply penalty to the amount outstanding before this payment.
+        penalty = ZERO
+        if late_days > 0 and remaining > ZERO:
+            daily_rate = D("0.01") / D("30")
+            penalty = money(remaining * daily_rate * D(late_days))
+
+        self.record_payment(
+            ticket, group, month, accepted, timestamp,
+            late_days, penalty, due
+        )
+
+        # Excess payment is a credit, not another subscription.
         if amount > accepted:
             ticket.total_paid += amount - accepted
 
-    def record_payment(self, ticket, group, month, amount, timestamp):
+    def record_payment(
+        self, ticket, group, month, amount, timestamp,
+        late_days=0, penalty=ZERO, amount_due=ZERO
+    ):
 
         ticket.total_paid += amount
-
         group.total_subscriptions += amount
 
         ticket.payment_history[month].append((timestamp, amount))
@@ -366,8 +390,14 @@ class ChitFundEngine:
         })
 
         ledger["amount_paid"] += amount
-
+        ledger["amount_due"] = amount_due
         ledger["paid_on"] = timestamp.strftime("%Y-%m-%d %H:%M:%S")
+        ledger["days_late"] = max(ledger["days_late"], late_days)
+        ledger["penalty"] += penalty
+
+        ticket.total_penalty += penalty
+        group.penalties_collected += penalty
+
 
     # --------------------------------------------------------
     # BIDS
@@ -486,7 +516,80 @@ class ChitFundEngine:
 
         key = (ticket_id, group_id, month)
         self.refresh_pending_prize(key)
+        # --------------------------------------------------------
+    # DEFAULT DETECTION
+    # --------------------------------------------------------
 
+    def review_defaults(self, group, month):
+
+        current_defaulters = []
+
+        for ticket in group.tickets.values():
+            if ticket.joined_month > month:
+                continue
+
+            if ticket.removed:
+                continue
+
+            previous_dividend = ZERO
+
+            if month > 1:
+                previous_dividend = ticket.ledger.get(
+                    month - 1, {}
+                ).get("dividend_received", ZERO)
+
+            due = max(
+                ZERO,
+                group.subscription - previous_dividend
+            )
+
+            paid = sum(
+                (amount for timestamp, amount
+                 in ticket.payment_history.get(month, [])),
+                ZERO
+            )
+
+            ledger = ticket.ledger.setdefault(month, {
+                "amount_due": due,
+                "amount_paid": ZERO,
+                "paid_on": "",
+                "days_late": 0,
+                "penalty": ZERO,
+                "dividend_received": ZERO,
+                "status": "ACTIVE"
+            })
+
+            ledger["amount_due"] = due
+            ledger["amount_paid"] = paid
+
+            if paid < due:
+                ticket.missed_months.add(month)
+            else:
+                ticket.missed_months.discard(month)
+
+            consecutive = 0
+
+            for m in range(month, ticket.joined_month - 1, -1):
+
+                if m in ticket.missed_months:
+                    consecutive += 1
+                else:
+                    break
+
+            if consecutive >= 2:
+                ticket.defaulter = True
+
+            if consecutive >= 5 and not ticket.won:
+                ticket.removed = True
+                ledger["status"] = "REMOVED"
+
+            elif ticket.defaulter and month in ticket.missed_months:
+                ledger["status"] = "DEFAULTER"
+
+            if ticket.defaulter and month in ticket.missed_months:
+                current_defaulters.append(ticket.id)
+
+        return current_defaulters
     # --------------------------------------------------------
     # AUCTION
     # --------------------------------------------------------
@@ -502,6 +605,10 @@ class ChitFundEngine:
 
         if month == 1:
             return
+        current_defaulters = (
+            self.review_defaults(group, month - 1)
+            if month > 1 else []
+        )
 
         bids = group.monthly.get(month, {}).get("bids", [])
 
@@ -684,7 +791,7 @@ class ChitFundEngine:
             "foreman_remainder": remainder,
             "next_month_subscription": group.subscription - dividend,
             "eligible_bidders": len(eligible),
-            "defaulters": "",
+            "defaulters": ";".join(current_defaulters),            
             "penalties_accrued_this_month": ZERO,
             "prize_status": status
         })
@@ -693,31 +800,131 @@ class ChitFundEngine:
     # SUBSTITUTE
     # --------------------------------------------------------
 
+    
     def substitute(self, command):
 
         p = command["parts"]
 
         group_id = p[1]
         month = int(p[2])
-
         old_id = p[3]
         new_id = p[4]
+        timestamp = datetime.strptime(
+            p[5], "%Y-%m-%d %H:%M:%S"
+        )
+        amount_paid = money(p[6])
 
-        if old_id not in self.tickets or new_id not in self.tickets:
+        if group_id not in self.groups:
+            self.reject(command, group_id, new_id, "UNKNOWN_GROUP")
             return
 
+        if old_id not in self.tickets or new_id not in self.tickets:
+            self.reject(command, group_id, new_id, "UNKNOWN_TICKET")
+            return
+
+        group = self.groups[group_id]
         old = self.tickets[old_id]
         new = self.tickets[new_id]
 
         if old.group != group_id or new.group != group_id:
+            self.reject(command, group_id, new_id, "WRONG_GROUP")
             return
+
+        if new.joined_month != month or new.replaces != old_id:
+            self.reject(command, group_id, new_id, "INVALID_SUBSTITUTE")
+            return
+
+        if month < 1 or month > group.count:
+            self.reject(command, group_id, new_id, "INVALID_MONTH")
+            return
+
+        if amount_paid <= ZERO:
+            self.reject(command, group_id, new_id, "INVALID_AMOUNT")
+            return
+
+        required = ZERO
+        allocations = []
+
+        for m in range(1, month + 1):
+
+            previous_dividend = ZERO
+
+            if m > 1:
+                previous_statement = next(
+                    (
+                        s for s in self.monthly_statements
+                        if s["group_id"] == group_id
+                        and s["month_no"] == m - 1
+                    ),
+                    None
+                )
+
+                if previous_statement:
+                    previous_dividend = previous_statement[
+                        "dividend_per_member"
+                    ]
+
+            due = max(
+                ZERO,
+                group.subscription - previous_dividend
+            )
+
+            required += due
+            allocations.append((m, due))
+
+        if amount_paid != required:
+            self.reject(command, group_id, new_id, "SUBSTITUTE_PAYMENT_MISMATCH")
+            return
+
+        # Record the replacement's historical net subscriptions.
+        for m, due in allocations:
+
+            ledger = new.ledger.setdefault(m, {
+                "amount_due": ZERO,
+                "amount_paid": ZERO,
+                "paid_on": "",
+                "days_late": 0,
+                "penalty": ZERO,
+                "dividend_received": ZERO,
+                "status": "SUBSTITUTE"
+            })
+
+            ledger["amount_due"] = due
+            ledger["amount_paid"] = due
+            ledger["paid_on"] = timestamp.strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            ledger["status"] = "SUBSTITUTE"
+            current_statement = next(
+                (
+                    s for s in self.monthly_statements
+                    if s["group_id"] == group_id
+                    and s["month_no"] == m
+                ),
+                None
+            )
+
+            if current_statement:
+                ledger["dividend_received"] = current_statement[
+                    "dividend_per_member"
+                ]
+
+            new.payment_history[m].append((timestamp, due))
+
+        new.total_paid += amount_paid
+        group.total_subscriptions += amount_paid
 
         old.removed = True
 
-        new.joined_month = month
+        removal_month = month - 1
+        if removal_month in old.ledger:
+            old.ledger[removal_month]["status"] = "REMOVED"
 
+        new.joined_month = month
         new.removed = False
         new.defaulter = False
+        new.replaces = old_id
+
 
     # --------------------------------------------------------
     # TERMINATION
@@ -726,9 +933,122 @@ class ChitFundEngine:
     def terminate(self, command):
 
         group_id = command["parts"][1]
-
         group = self.groups[group_id]
+        month = group.count
 
+        # Review the previous month before the final month.
+        if month > 1:
+            self.review_defaults(group, month - 1)
+
+        current_defaulters = self.review_defaults(group, month)
+        # Calculate unpaid subscriptions pursued through security
+        group.sureties_pursued = ZERO
+
+        for ticket in group.tickets.values():
+
+            if not ticket.won or not ticket.defaulter:
+                continue
+
+            winning_month = next(
+                (
+                    m for m, result in group.monthly.items()
+                    if result.get("winner") == ticket.id
+                ),
+                None
+            )
+
+            if winning_month is None:
+                continue
+
+            security_key = (ticket.id, group.id, winning_month)
+
+            if (
+                security_key not in self.sureties
+                and security_key not in self.bank_guarantees
+            ):
+                continue
+
+            for missed_month in ticket.missed_months:
+                ledger = ticket.ledger.get(missed_month, {})
+
+                due = ledger.get("amount_due", ZERO)
+                paid = ledger.get("amount_paid", ZERO)
+
+                group.sureties_pursued += max(ZERO, due - paid)
+        commission = money(
+            group.value * group.commission_pct / D("100")
+        )
+
+        # Find the remaining active, unpaid-prize ticket.
+        candidates = []
+
+        for ticket in group.tickets.values():
+            if ticket.joined_month > month:
+                continue
+
+            if ticket.removed or ticket.won or ticket.defaulter:
+                continue
+
+            ledger = ticket.ledger.get(month, {})
+
+            amount_due = ledger.get("amount_due", ZERO)
+            amount_paid = ledger.get("amount_paid", ZERO)
+
+            if amount_paid < amount_due:
+                continue
+
+            candidates.append(ticket)
+
+        # Do not guess if the remaining ticket is ambiguous.
+        if len(candidates) != 1:
+            print(
+                "Termination error:",
+                group_id,
+                "expected exactly one eligible ticket, found",
+                len(candidates)
+            )
+            return
+
+        winner = candidates[0]
+        winner_id = winner.id
+
+        prize = group.value - commission
+
+        winner.won = True
+        group.winners.add(winner_id)
+
+        group.total_prizes += prize
+        group.total_commission += commission
+
+        group.monthly[month] = {
+            "bids": [],
+            "winner": winner_id,
+            "discount": commission,
+            "prize": prize,
+            "commission": commission,
+            "dividend": ZERO,
+            "remainder": ZERO
+        }
+
+        self.monthly_statements.append({
+            "group_id": group_id,
+            "month_no": month,
+            "month": self.month_date(group, month).strftime("%Y-%m"),
+            "winner_ticket_id": winner_id,
+            "winner_member_id": winner.member_id,
+            "discount": commission,
+            "prize": prize,
+            "foreman_commission": commission,
+            "dividend_per_member": ZERO,
+            "foreman_remainder": ZERO,
+            "next_month_subscription": ZERO,
+            "eligible_bidders": 1,
+            "defaulters": ";".join(current_defaulters),
+            "penalties_accrued_this_month": ZERO,
+            "prize_status": "PAID"
+        })
+
+        # Settle refunds for removed tickets that never won.
         for ticket in group.tickets.values():
 
             if ticket.removed and not ticket.won:
@@ -741,6 +1061,15 @@ class ChitFundEngine:
                 )
 
                 group.refunds += refund
+
+        print(
+            "Group terminated:",
+            group_id,
+            "| Final ticket:",
+            winner_id,
+            "| Prize:",
+            prize
+        )
 
     # --------------------------------------------------------
     # COMMAND PROCESSING
@@ -789,6 +1118,13 @@ class ChitFundEngine:
                 for month in range(1, group.count + 1):
 
                     ledger = ticket.ledger.get(month, {})
+                    winner_month = next(
+                        (
+                            m for m, result in group.monthly.items()
+                            if result.get("winner") == ticket.id
+                        ),
+                        None
+                    )
 
                     self.member_ledger.append({
 
@@ -817,9 +1153,10 @@ class ChitFundEngine:
                         ),
 
                         "status": (
-                            "REMOVED" if ticket.removed
-                            else "WON" if ticket.won
-                            else "DEFAULTER" if ticket.defaulter
+                            ledger.get("status")
+                            if ledger.get("status") in ("DEFAULTER", "REMOVED", "SUBSTITUTE")
+                            else "WON"
+                            if winner_month is not None and month >= winner_month
                             else "ACTIVE"
                         )
                     })
@@ -884,6 +1221,21 @@ class ChitFundEngine:
     # --------------------------------------------------------
 
     def generate_reports(self):
+
+        # Calculate penalties for each group and month
+        for statement in self.monthly_statements:
+            group = self.groups[statement["group_id"]]
+            month = statement["month_no"]
+
+            monthly_penalties = sum(
+                (
+                    ticket.ledger.get(month, {}).get("penalty", ZERO)
+                    for ticket in group.tickets.values()
+                ),
+                ZERO
+            )
+
+            statement["penalties_accrued_this_month"] = monthly_penalties
 
         self.generate_member_ledger()
 
@@ -962,12 +1314,63 @@ class ChitFundEngine:
     # --------------------------------------------------------
     # RUN
     # --------------------------------------------------------
+    def create_month_one_foreman_prizes(self):
+
+        for group_id, group in self.groups.items():
+
+            foremen = [
+                ticket
+                for ticket in group.tickets.values()
+                if ticket.role == "FOREMAN"
+            ]
+
+            if not foremen:
+                raise ValueError(
+                    f"No foreman found for group {group_id}"
+                )
+
+            foreman = foremen[0]
+
+            commission = money(
+                group.value * group.commission_pct / D("100")
+            )
+
+            prize = group.value - commission
+
+            foreman.won = True
+            group.winners.add(foreman.id)
+
+            group.total_prizes += prize
+            group.total_commission += commission
+
+            statement = {
+                "group_id": group_id,
+                "month_no": 1,
+                "month": self.month_date(group, 1).strftime("%Y-%m"),
+                "winner_ticket_id": foreman.id,
+                "winner_member_id": foreman.member_id,
+                "discount": commission,
+                "prize": prize,
+                "foreman_commission": commission,
+                "dividend_per_member": ZERO,
+                "foreman_remainder": ZERO,
+                "next_month_subscription": group.subscription,
+                "eligible_bidders": 0,
+                "defaulters": "",
+                "penalties_accrued_this_month": ZERO,
+                "prize_status": "PAID"
+            }
+
+            self.monthly_statements.append(statement)
+            group.monthly[1] = statement
 
     def run(self):
 
         self.load_groups()
 
         self.load_members()
+
+        self.create_month_one_foreman_prizes()
 
         self.load_commands()
 
